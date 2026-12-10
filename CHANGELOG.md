@@ -1629,8 +1629,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletion role in one forced request, which the server applies
   all-or-nothing. The served dependents listing also carries each child
   without its ephemeral flag, so a burn that got past the transaction would
-  have deleted the molecule's root and left its steps; a remote burn re-reads
-  each member listed as durable before deciding what to delete. Embedded and
+  have deleted the molecule's root and left its steps; the molecule loader
+  now reads each member in full on a remote backend (below). Embedded and
   SQL-server workspaces burn as before.
 
   One behaviour differs from an embedded burn: the server's delete rewrites
@@ -1649,6 +1649,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--json`, prints only the molecules it did burn, and exits 1. A molecule id
   that does not resolve is still counted without changing the exit code, as
   before.
+
+- **`bd mol squash`, `bd mol distill` and the `--dry-run` previews of `bd mol
+  pour` and `bd mol wisp` see a molecule's real steps on a workspace
+  connected to a remote `bd serve`.** The served dependents listing carries
+  each child as a shallow row (id, status, type, priority, title, close
+  reason), and the molecule loader took the rows as they came. `bd mol squash
+  <wisp-molecule>` found no ephemeral steps, reported 0 squashed and exited
+  0 with every wisp left in place; `bd mol distill` wrote a formula whose
+  steps had no description or labels, and a `--var` found only in step text
+  was refused; the `--dry-run` of `bd mol pour` and `bd mol wisp` from a
+  stored proto missed variables used only in step text. On a remote backend
+  the loader now reads every member below the root in full (one read per
+  member). A real `bd mol pour`, `bd mol bond` and `bd cook --persist`
+  are still refused over HTTP, because they need a client-side transaction.
+
+  `bd mol squash` also no longer needs a client-side transaction there. It
+  previews the wisp deletion (a dry-run delete, so the 1000-id cap, a server
+  without `issues.delete` or any other refusal is found before anything is
+  written), creates and closes the digest, deletes the wisps in one forced
+  request, then closes the wisp root and moves it off the wisp plane. These
+  are separate requests, so a remote squash is not atomic. It is retry-safe
+  where the outcome is known: a failure closing the digest, a wisp delete that
+  bd serve refused (a coded 4xx or `busy`) or, under `--keep-children`, a root
+  close it refused deletes the digest again, so a re-run makes exactly one.
+  When the digest create or the wisp delete fails with an unknown outcome (a
+  transport error, a timeout, a gateway answer with no problem code,
+  `internal`, `db_unavailable`), nothing is undone, because the request may
+  still land. After the create, the error says to wait a minute, list the
+  root's children (`bd children <root>`) and delete any open `Digest:` task
+  before squashing again. After the wisp delete, the squash keeps the digest,
+  reads every wisp back and goes on only when none is left, and otherwise says
+  how to check and finish. Any other failure closing or promoting the root is
+  not undone either: the error says what has already happened and how to
+  finish by hand (`bd close <root> --force`, then `bd promote <root>`). A
+  server with deletion turned off refuses before anything is written, and bd
+  points at `--keep-children`. As with a remote burn, the server's delete
+  rewrites references to the deleted wisps in the surviving beads linked to
+  them (the root's description, durable dependents) to `[deleted:<id>]`; an
+  embedded squash keeps the text. A server that does not advertise
+  `issues.update.persistence` (bd 1.3.0) leaves the closed root a wisp, which
+  bd reports on stderr; as a closed wisp it can then be reclaimed by wisp
+  cleanup. Embedded and SQL-server workspaces are unchanged.
 
 - **`bd close --claim-next` works on an HTTP-backed workspace.** The client
   refused it with `CloseBatchRequest.ClaimNext is not expressible on the v0
@@ -2174,7 +2216,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tar: ... No such file or directory` after a successful download. Following
   the GitHub release redirect, the postinstall script scheduled a delete of
   the archive path and then downloaded to that same path, so the delete could
-  remove the finished archive before extraction (#7791).
+  remove the finished archive before extraction (#7780, reported by
+  @ganniterix; first fixed by @rjgeng in #7791).
 - **Migration 0059 (and its wisp twin, ignored migration 0015) no longer runs
   for hours on clones with many wisp dependencies** (#6520). Their
   `is_blocked` recompute probed the wisp dependency graph with correlated
@@ -2233,6 +2276,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of whatever server listened at that port, and it refused a server only a
   socket names for want of a port. It now dials the live socket first, else
   TCP, as the store does. `bd dolt drop-database` uses the same connection.
+- The documented meaning of `dependency_count` and `dependent_count` is
+  corrected; the counts themselves are unchanged
+  ([#5688](https://github.com/gastownhall/beads/issues/5688)). On `bd list`,
+  `bd ready` and `bd export` rows, and on `/v0/beads/issues` and
+  `/v0/beads/ready`, they count `blocks` edges only, so an epic whose
+  dependents are all parent-child children reports `dependent_count: 0`;
+  `bd show` counts every edge type. Neither is a count of open dependents.
+  Automation that gates on a list row's `dependent_count` (for example
+  "never close an issue with open dependents") should switch to
+  `bd dep list <id> --direction=up --json` and filter by status; see the
+  JSON Output Schema Contract's consumer guidelines.
 - With several stores open in one process, the `bd.db.pool_open`,
   `pool_in_use`, `pool_idle` and `pool_max_open` gauges now report the pools
   of the stores open now, summed. Each store registered the gauges with its
@@ -2301,6 +2355,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   symlinked `config.yaml` is written through to its target, the file keeps
   its own permissions, and a read-only `config.yaml` is still refused. The
   user-global `config.yaml` gets the same treatment.
+- In proxied-server mode, the proxy no longer shuts down as idle while it is
+  serving a steady stream of short `bd` commands (#7191). Its idle watcher
+  looked at the open-connection count once per tick, so a connection that
+  opened and closed between two ticks went unseen. Each authenticated
+  connection's start and end now restart the idle timeout, so the proxy exits
+  a full timeout after its last client finishes. Connections that never
+  authenticate still do not keep it up.
 - `bd config get` for a config.yaml, git-config or user-global key no longer
   opens the database just because one exists, so it answers from those files
   while the Dolt server is down instead of failing the open (GH#5108). In
@@ -2628,6 +2689,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   until the process restarted. A connection whose lookup fails reports
   `uow: rediscover proxy endpoint: <cause>` (#7295; builds on #7998 by
   @vishnujayvel).
+- `bd serve` on a proxied-server workspace now answers a request whose proxy
+  lookup fails, such as a cold start that overruns the proxy's 15s start
+  deadline, with 503 `db_unavailable` and `Retry-After` instead of 500
+  `internal`, so readiness probes and clients retry it as they retry any
+  other unreachable database. The failed connection's error keeps its text
+  and is marked `uow.ErrEndpointUnavailable` (#8135).
 - `bd dolt push <remote>` and `bd dolt pull <remote>` now push to and pull
   from the named remote. bd ignored the name, so `bd dolt push 1st` pushed to
   the default remote and reported "Push complete."; a name that differs from
@@ -3014,6 +3081,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   affected. Embedded and proxied-server workspaces, workspaces without a
   `metadata.json` of their own, and shared-server mode named only by
   `dolt.shared-server` in a config.yaml are unchanged.
+
+- `bd doctor`'s "bd prime Command/Output" and "Prime Documentation" checks now
+  run the bd binary that is running doctor, in the workspace being diagnosed
+  (GH#8130). They ran whichever `bd` came first on PATH, in the caller's
+  working directory, so `bd doctor <path>` checked the wrong workspace, a
+  missing PATH `bd` was reported as a broken `bd prime`, and a different
+  installed bd version could open, and migrate, the database being diagnosed.
+  The child now runs as `bd -C <path> prime --no-memories`: it uses the
+  workspace bd resolves from `<path>`, a linked git worktree included, and
+  opens no database, so it cannot migrate one past `--readonly` or a migration
+  freeze. A failed check shows the end of the child's output and the exact
+  command to rerun. Whether `bd` is on PATH is still reported by
+  "CLI Availability".
 
 - `bd doctor` no longer treats a `.beads/.gitignore` stricter than 0600
   (e.g. 0400) as having loose permissions: only group/other access warns,
